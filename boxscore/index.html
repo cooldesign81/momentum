@@ -544,6 +544,7 @@
         <div class="btns" style="margin-top:8px">
           <button id="copyScore">점수 줄 복사</button>
           <button id="btnCsv">CSV 저장</button>
+          <button id="btnArticle" title="시간순 경기 흐름·쿼터별 점수·요약이 담긴 기사용 데이터">기사용 JSON 저장</button>
           <button id="btnSaveJson">기록 파일 저장</button>
           <button id="btnLoadJson">기록 파일 불러오기</button>
           <button id="btnClear" style="color:var(--danger)">기록 모두 지우기</button>
@@ -1745,6 +1746,98 @@ $('#btnCsv').addEventListener('click', () => {
   const rows = [['TEAM', 'PLAYER', ...OUT.map(o => o[1])]];
   [0, 1].forEach(ti => boxOf(ti).filter(l => l.played).forEach(l => rows.push([game.teams[ti].name, l.name, ...OUT.map(([k]) => /p$/.test(k) && k !== 'pts' ? pct(l[k]) : l[k])])));
   download(fileBase() + '.csv', '﻿' + rows.map(r => r.map(q).join(',')).join('\n'), 'text/csv');
+});
+// ---------- 기사용 JSON ----------
+// 기록 파일(.boxscore.json)은 앱이 다시 열기 위한 것이라 코드와 편집 설정이 섞여 있어요. 기사에 쓰는 데이터는 따로 뽑아요:
+// 시간순 기록마다 쿼터·누적 점수·점수차를 계산해 붙이고, 쿼터별 점수·역전·연속 득점·선수 기록을 요약해요.
+const ACTION_CAT = { p2: '득점', p3: '득점', ft: '득점', m2: '슛 실패', m3: '슛 실패', mft: '슛 실패', oreb: '리바운드', dreb: '리바운드', ast: '어시스트', stl: '스틸', blk: '블록', to: '턴오버', pf: '파울' };
+const qName = q => q <= 4 ? q + 'Q' : (q === 5 ? 'OT' : 'OT' + (q - 4));
+const pctNum = v => v == null ? null : Math.round(v * 1000) / 10;
+function articleData() {
+  const names = game.teams.map(t => t.name), A = 0, B = 1;
+  if (names[A] === names[B]) { names[A] += ' (왼쪽)'; names[B] += ' (오른쪽)'; }   // 같은 이름이면 JSON 키가 겹치니 구분해요
+  const evs = [...game.events].sort((a, b) => a.t - b.t || a.id - b.id);
+  const startQ = +(game.sb && game.sb.startQ) || 1, lastQ = Math.max(startQ, stateAt(1e9).q);
+  const hasVideoTimes = evs.some(e => e.t > 0);
+  const sc = [0, 0], plays = [], qs = {};
+  for (let q = startQ; q <= lastQ; q++) qs[q] = { quarter: qName(q), points: [0, 0], teamFouls: [0, 0], leadChanges: 0, scorers: [new Map(), new Map()], endScore: null };
+  let lastLeader = null, leadChanges = 0, ties = 0;
+  const largest = [null, null];   // 팀별 최대 리드
+  evs.forEach((e, i) => {
+    const q = stateAt(e.t).q, fx = STAT[e.k].fx, pts = fx.pts || 0, before = Math.sign(sc[A] - sc[B]);
+    sc[e.team] += pts;
+    const diff = sc[A] - sc[B], leader = Math.sign(diff), flags = [];
+    const Q = qs[q] || (qs[q] = { quarter: qName(q), points: [0, 0], teamFouls: [0, 0], leadChanges: 0, scorers: [new Map(), new Map()], endScore: null });
+    if (pts) {
+      Q.points[e.team] += pts; Q.scorers[e.team].set(e.player, (Q.scorers[e.team].get(e.player) || 0) + pts);
+      if (leader !== 0 && lastLeader !== null && leader !== lastLeader) { leadChanges++; Q.leadChanges++; flags.push('역전'); }
+      if (leader === 0 && sc[A] > 0) { ties++; flags.push('동점'); }
+      if (leader !== 0) lastLeader = leader;
+      if (leader !== 0 && Math.abs(diff) > (largest[leader > 0 ? A : B]?.margin || 0)) largest[leader > 0 ? A : B] = { margin: Math.abs(diff), play: i + 1, quarter: qName(q), videoTime: hasVideoTimes ? fmt(e.t) : null, score: [...sc] };
+    }
+    if (e.k === 'pf') Q.teamFouls[e.team]++;
+    Q.endScore = [...sc];
+    plays.push({
+      n: i + 1, quarter: qName(q), videoTime: hasVideoTimes ? fmt(e.t) : null, videoSeconds: hasVideoTimes ? Math.round(e.t * 10) / 10 : null,
+      team: names[e.team], player: e.player, action: STAT[e.k].short, category: ACTION_CAT[e.k], points: pts || undefined,
+      score: { [names[A]]: sc[A], [names[B]]: sc[B] }, leader: leader === 0 ? '동점' : names[leader > 0 ? A : B], margin: Math.abs(diff), flags: flags.length ? flags : undefined,
+    });
+  });
+  // 연속 득점: 상대가 득점하지 않는 동안 한 팀이 쌓은 점수 (6점 이상, 큰 순서로 5개)
+  const scoring = plays.filter(p => p.points), runs = [];
+  let cur = null;
+  scoring.forEach(p => {
+    const ti = names.indexOf(p.team), before = [p.score[names[A]] - (ti === A ? p.points : 0), p.score[names[B]] - (ti === B ? p.points : 0)];
+    if (cur && cur.ti === ti) { cur.points += p.points; cur.plays++; cur.to = p; cur.after = [p.score[names[A]], p.score[names[B]]]; }
+    else { if (cur) runs.push(cur); cur = { ti, points: p.points, plays: 1, from: p, to: p, before, after: [p.score[names[A]], p.score[names[B]]] }; }
+  });
+  if (cur) runs.push(cur);
+  const topRuns = runs.filter(r => r.points >= 6).sort((a, b) => b.points - a.points || a.from.n - b.from.n).slice(0, 5).map(r => ({
+    team: names[r.ti], points: r.points, against: 0, scoringPlays: r.plays, from: r.from.quarter + (r.from.videoTime ? ' ' + r.from.videoTime : ''), to: r.to.quarter + (r.to.videoTime ? ' ' + r.to.videoTime : ''), scoreBefore: r.before, scoreAfter: r.after,
+  }));
+  const quarters = Object.keys(qs).map(Number).sort((a, b) => a - b).map(q => {
+    const Q = qs[q], top = Q.scorers.map(m => { const l = [...m.entries()].sort((a, b) => b[1] - a[1])[0]; return l ? { player: l[0], points: l[1] } : null; });
+    const cum = [0, 0]; for (let k = startQ; k <= q; k++) { cum[0] += qs[k].points[0]; cum[1] += qs[k].points[1]; }
+    return { quarter: Q.quarter, points: { [names[A]]: Q.points[A], [names[B]]: Q.points[B] }, cumulative: { [names[A]]: cum[A], [names[B]]: cum[B] }, teamFouls: { [names[A]]: Q.teamFouls[A], [names[B]]: Q.teamFouls[B] }, leadChanges: Q.leadChanges, topScorer: { [names[A]]: top[A], [names[B]]: top[B] } };
+  });
+  const players = [A, B].map(ti => boxOf(ti).filter(l => l.played).sort((a, b) => b.pts - a.pts || b.reb - a.reb || b.ast - a.ast).map(l => ({
+    name: l.name, pts: l.pts, fg: `${l.fgm}/${l.fga}`, fgPct: pctNum(l.fgp), threePt: `${l.tpm}/${l.tpa}`, threePtPct: pctNum(l.tpp), ft: `${l.ftm}/${l.fta}`, ftPct: pctNum(l.ftp),
+    reb: l.reb, offReb: l.oreb, defReb: l.dreb, ast: l.ast, stl: l.stl, blk: l.blk, to: l.to, pf: l.pf,
+  })));
+  const totals = [A, B].map(ti => { const t = totalOf(boxOf(ti)); return { pts: t.pts, fg: `${t.fgm}/${t.fga}`, fgPct: pctNum(t.fgp), threePt: `${t.tpm}/${t.tpa}`, threePtPct: pctNum(t.tpp), ft: `${t.ftm}/${t.fta}`, ftPct: pctNum(t.ftp), reb: t.reb, ast: t.ast, stl: t.stl, blk: t.blk, to: t.to, pf: t.pf }; });
+  const best = key => { const all = [A, B].flatMap(ti => boxOf(ti).filter(l => l.played).map(l => ({ team: names[ti], player: l.name, value: l[key] }))), mx = Math.max(0, ...all.map(x => x.value)); return mx ? all.filter(x => x.value === mx) : []; };
+  const final = [sc[A], sc[B]], idxQ = n => quarters[n - startQ];
+  const made = new Date(parseInt(game.id, 36));
+  return {
+    format: 'momentum-article-v1',
+    game: { title: gameTitle(), week: game.week || null, recordedOn: isFinite(+made) && +made > 1.4e12 ? made.toISOString().slice(0, 10) : null, teams: { left: names[A], right: names[B] }, finalScore: { [names[A]]: final[A], [names[B]]: final[B] }, winner: final[A] === final[B] ? null : names[final[A] > final[B] ? A : B], margin: Math.abs(final[A] - final[B]), overtime: lastQ > 4 },
+    notes: [
+      hasVideoTimes ? 'videoTime은 경기 시계가 아니라 영상을 이어 붙인 전체 영상의 재생 위치예요.' : '이 기록에는 영상 시각이 없어요. plays는 입력한 순서이고 실제 경기 순서와 다를 수 있어요.',
+      'plays의 score·leader·margin은 그 기록 직후의 값이에요. flags의 역전은 앞서던 팀이 바뀐 득점, 동점은 점수가 같아진 득점이에요.',
+      'leadChanges는 앞서는 팀이 바뀐 횟수이고 동점을 거쳐 바뀐 것도 세요. 0대0의 첫 리드는 세지 않아요.',
+      'biggestRuns는 상대가 득점하지 않는 동안 한 팀이 쌓은 연속 득점이에요 (6점 이상, 큰 순서로 최대 5개, 쿼터를 넘어 이어질 수 있어요).',
+      'score가 배열로 된 곳(largestLead, biggestRuns의 scoreBefore·scoreAfter)은 [왼쪽 팀, 오른쪽 팀] 순서예요.',
+      '선수 기록은 출전으로 체크된 선수만 들어가요.',
+    ],
+    summary: {
+      quarterScores: quarters.map(q => ({ quarter: q.quarter, ...Object.fromEntries(names.map(n => [n, q.points[n]])) })),
+      halftime: idxQ(startQ + 1) ? idxQ(startQ + 1).cumulative : null,
+      afterRegulation: lastQ > 4 && idxQ(4) ? idxQ(4).cumulative : null,
+      leadChanges, ties, largestLead: { [names[A]]: largest[A], [names[B]]: largest[B] },
+      biggestRuns: topRuns,
+      leaders: { points: best('pts'), rebounds: best('reb'), assists: best('ast'), steals: best('stl'), blocks: best('blk') },
+    },
+    quarters,
+    teamTotals: { [names[A]]: totals[A], [names[B]]: totals[B] },
+    players: { [names[A]]: players[A], [names[B]]: players[B] },
+    plays,
+  };
+}
+$('#btnArticle').addEventListener('click', () => {
+  if (!game.events.length) { toast('기록이 아직 없어요.', true); return; }
+  const d = articleData();
+  download(fileBase() + '.article.json', JSON.stringify(d, null, 1), 'application/json');
+  toast(`기사용 JSON을 저장했어요. 기록 ${d.plays.length}개${d.plays.some(p => p.videoTime) ? '' : ' · 영상 시각 없음(입력 순서)'}`);
 });
 $('#btnSaveJson').addEventListener('click', () => download(fileBase() + '.boxscore.json', JSON.stringify(game, null, 1), 'application/json'));
 $('#btnLoadJson').addEventListener('click', () => $('#jsonInput').click());
