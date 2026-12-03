@@ -288,6 +288,10 @@
   .log .ev.now { background: rgba(143,240,224,.07); }
 
   .log .ev.qrow { color: var(--muted); font-style: italic; }
+  .log.mv .ev { grid-template-columns: 22px 56px 1fr auto; }
+  .log .ev .sel { display: none; }
+  .log.mv .ev .sel { display: block; }
+  .log.mv .ev.picked { background: rgba(143,240,224,.16); }
   /* 영상 편집 탭 */
   .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; align-items: end; }
   .team-row { display: grid; grid-template-columns: 1fr auto 36px 36px; gap: 6px; align-items: center; margin-bottom: 6px; font-size: 13px; }
@@ -507,6 +511,20 @@
       <section class="row">
         <select id="logFilter"></select>
         <label class="check" style="white-space:nowrap"><input type="checkbox" id="logFollow" checked> 영상 따라가기</label>
+        <button id="btnMoveMode" class="hidden" style="white-space:nowrap" title="기록 여러 개를 골라 다른 영상 자리로 옮겨요">기록 옮기기</button>
+      </section>
+      <section id="moveBar" class="hidden">
+        <div class="hint" style="margin-bottom:6px">옮길 기록을 골라 주세요. 한 줄을 누르고 다른 줄을 Shift+클릭하면 그 사이가 모두 선택돼요.</div>
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <button id="mvAll">전체 선택</button><button id="mvNone">선택 해제</button>
+          <span id="mvCount" class="hint"></span>
+        </div>
+        <div class="row" style="gap:6px;flex-wrap:wrap;margin-top:6px">
+          <label class="hint">기록한 영상 <select id="mvFrom"></select></label>
+          <label class="hint">옮길 영상 <select id="mvTo"></select></label>
+          <button id="mvGo" class="primary">옮기기</button>
+        </div>
+        <div class="hint" style="margin-top:4px">'기록한 영상'은 이 기록들을 처음 기록할 때 그 영상이 있던 자리예요. 그 영상의 같은 순간으로 옮겨져요.</div>
       </section>
       <div class="log" id="log"></div>
     </div>
@@ -951,17 +969,31 @@ async function openFiles(files, append) {
     clips.push(...await load(files.filter(f => !clips.some(c => c.key === clipKey(f)))));
     warnBad();
     game.source = { type: 'file', names: clips.map(c => c.name) };
+    stampLayout();
     save(); renderClips(); renderMarkers(); updateSrcLabel();
     return;
   }
   const loaded = await load(files);
   warnBad();
   if (!loaded.length) return;
+  // 열려 있던 영상(없으면 저장해 둔 배치)을 기억해 뒀다가, 이어서 기록하는 경우 기록이 자기 영상을 따라가게 해요.
+  const oldLay = mode === 'file' && clips.length ? layOf() : (game.layout || []);
   attachSource({ type: 'file', names: loaded.map(c => c.name) });
   teardownYt();
   clips.forEach(c => URL.revokeObjectURL(c.url));
   clips = loaded;
   mode = 'file'; cur = 0; pendingSeek = null;
+  const newLay = layOf();
+  const same = oldLay.length === newLay.length && oldLay.every((c, i) => c.key === newLay[i].key && Math.abs(c.dur - newLay[i].dur) < 0.05);
+  // 예전 영상이 모두 새로 연 영상 안에 있을 때만 옮겨요 (아니면 기록을 잃을 수 있어서 그대로 둬요)
+  if (oldLay.length && !same && (game.events.length || game.quarters.length || game.comments.length || game.inserts.length || game.music.length)
+    && oldLay.every(o => newLay.some(n => n.key === o.key))) {
+    relayout(oldLay, newLay);
+    toast('기록을 각자 영상 자리로 옮겼어요.');
+  }
+  game.source = { type: 'file', names: loaded.map(c => c.name) };
+  stampLayout();
+  save();
   sortedCache = null; lastBoardKey = '';
   video.src = clips[0].url;
   showStage();
@@ -1335,10 +1367,16 @@ function renderLog() {
   $('#logFilter').innerHTML = opts2.map(([v, l]) => `<option value="${esc(v)}" ${v === f ? 'selected' : ''}>${esc(l)}</option>`).join('');
   const list = [...game.events.filter(e => !f || f === e.team + ':' + e.player), ...(f ? [] : game.quarters.map(q => ({ ...q, q: true })))]
     .sort((a, b) => a.t - b.t || a.id - b.id);
+  const pk = e => mvSel.has((e.q ? 'q' : 'e') + e.id);
+  $('#log').classList.toggle('mv', mvMode);
   $('#log').innerHTML = list.length ? list.map(e => e.q
-    ? `<div class="ev qrow" data-t="${+e.t}"><span class="t">${fmt(e.t)}</span><span>다음 쿼터 → ${quarterLabel(stateAt(e.t).q)}</span><button class="x" data-delq="${+e.id}" title="지우기">✕</button></div>`
-    : `<div class="ev" data-id="${+e.id}" data-t="${+e.t}"><span class="t">${fmt(e.t)}</span><span><span class="${e.team ? 'b' : 'a'}">${esc(e.player)}</span> ${STAT[e.k].short}</span><button class="x" data-del="${+e.id}" title="지우기">✕</button></div>`).join('')
+    ? `<div class="ev qrow ${pk(e) ? 'picked' : ''}" data-key="q${+e.id}" data-t="${+e.t}"><input type="checkbox" class="sel" ${pk(e) ? 'checked' : ''}><span class="t">${fmt(e.t)}</span><span>다음 쿼터 → ${quarterLabel(stateAt(e.t).q)}</span><button class="x" data-delq="${+e.id}" title="지우기">✕</button></div>`
+    : `<div class="ev ${pk(e) ? 'picked' : ''}" data-id="${+e.id}" data-key="e${+e.id}" data-t="${+e.t}"><input type="checkbox" class="sel" ${pk(e) ? 'checked' : ''}><span class="t">${fmt(e.t)}</span><span><span class="${e.team ? 'b' : 'a'}">${esc(e.player)}</span> ${STAT[e.k].short}</span><button class="x" data-del="${+e.id}" title="지우기">✕</button></div>`).join('')
     : '<section class="hint">아직 기록이 없어요.</section>';
+  const canMove = mode === 'file' && clips.length > 1;
+  $('#btnMoveMode').classList.toggle('hidden', !canMove);
+  if (mvMode && !canMove) { mvMode = false; mvSel = new Set(); $('#moveBar').classList.add('hidden'); $('#log').classList.remove('mv'); }
+  renderMoveBar();
   lastNow = null;
 }
 $('#logFilter').addEventListener('change', renderLog);
@@ -1348,7 +1386,62 @@ $('#log').addEventListener('click', ev => {
   const delq = ev.target.closest('[data-delq]');
   if (delq) { forget(+delq.dataset.delq); removeQuarter(+delq.dataset.delq); return; }
   const row = ev.target.closest('.ev');
+  if (row && mvMode) { pickRow(row, ev.shiftKey); return; }
   if (row) player.seek(+row.dataset.t - 3);
+});
+
+// ---------- 기록 옮기기 ----------
+// 영상을 나중에 붙이다가 기록이 다른 영상 자리에 가 있을 때, 기록을 골라 원하는 영상으로 옮겨요.
+let mvMode = false, mvSel = new Set(), mvLast = null, mvFromAuto = true;
+function setMoveMode(on) {
+  mvMode = on; mvSel = new Set(); mvLast = null; mvFromAuto = true;
+  $('#moveBar').classList.toggle('hidden', !on);
+  $('#btnMoveMode').textContent = on ? '옮기기 끝내기' : '기록 옮기기';
+  if (on) $('#logFilter').value = '';
+  renderLog();
+}
+$('#btnMoveMode').addEventListener('click', () => setMoveMode(!mvMode));
+function pickRow(row, range) {
+  const keys = [...$$('#log .ev')].map(r => r.dataset.key), k = row.dataset.key;
+  if (range && mvLast && keys.includes(mvLast)) {
+    const a = keys.indexOf(mvLast), b = keys.indexOf(k);
+    keys.slice(Math.min(a, b), Math.max(a, b) + 1).forEach(x => mvSel.add(x));
+  } else if (mvSel.has(k)) mvSel.delete(k);
+  else mvSel.add(k);
+  mvLast = k;
+  renderLog();
+}
+function mvItems() {
+  return [...game.events.filter(e => mvSel.has('e' + e.id)), ...game.quarters.filter(q => mvSel.has('q' + q.id))];
+}
+function renderMoveBar() {
+  if (!mvMode) return;
+  const items = mvItems();
+  $('#mvCount').textContent = `${items.length}개 선택`;
+  const opts = clips.map((c, i) => `${i + 1}. ${c.name} (${quarterLabel(stateAt(offset(i) + 0.001).q)})`);
+  const f0 = $('#mvFrom').value, t0 = $('#mvTo').value;
+  const first = items.length ? clipAt(Math.min(...items.map(x => x.t)))[0] : 0;
+  const fill = (id, v) => { $(id).innerHTML = opts.map((o, i) => `<option value="${i}" ${String(i) === v ? 'selected' : ''}>${esc(o)}</option>`).join(''); };
+  // '기록한 영상'은 고른 기록 중 가장 앞 기록이 있는 영상으로 맞춰요. 직접 바꾸면 그 값을 써요.
+  fill('#mvFrom', mvFromAuto || f0 === '' ? String(first) : f0);
+  fill('#mvTo', t0 === '' ? '0' : t0);
+  $('#mvGo').disabled = !items.length;
+}
+$('#mvFrom').addEventListener('change', () => { mvFromAuto = false; });
+$('#mvAll').addEventListener('click', () => { mvSel = new Set([...game.events.map(e => 'e' + e.id), ...game.quarters.map(q => 'q' + q.id)]); renderLog(); });
+$('#mvNone').addEventListener('click', () => { mvSel = new Set(); mvLast = null; mvFromAuto = true; renderLog(); });
+$('#mvGo').addEventListener('click', () => {
+  const items = mvItems(); if (!items.length) return;
+  const from = +$('#mvFrom').value, to = +$('#mvTo').value;
+  if (from === to) { toast('기록한 영상과 옮길 영상이 같아요.', true); return; }
+  const d = offset(to) - offset(from), end = offset(to) + clips[to].dur - 0.01;
+  if (!confirm(`기록 ${items.length}개를 '${clips[from].name}' 자리에서 '${clips[to].name}' 자리로 옮길까요?`)) return;
+  items.forEach(x => { x.t = Math.max(offset(to), Math.min(end, x.t + d)); });
+  game.events.sort((a, b) => a.t - b.t || a.id - b.id);
+  game.quarters.sort((a, b) => a.t - b.t);
+  mvSel = new Set(); mvLast = null; mvFromAuto = true;
+  save(); renderEntry(); renderLog(); renderBox(); renderMarkers(); renderClips(); lastBoardKey = '';
+  toast(`${items.length}개를 옮겼어요.`);
 });
 
 function boxTable(ti) {
@@ -2141,21 +2234,29 @@ function markCutOut() {
 $('#btnCutIn').addEventListener('click', ev => { markCutIn(); ev.currentTarget.blur(); });
 $('#btnCutOut').addEventListener('click', ev => { markCutOut(); ev.currentTarget.blur(); });
 
-// ---------- 영상 목록 (순서 바꾸기·빼기) ----------
-// 영상 순서를 바꾸면 각 기록·쿼터·잘라낸 구간이 자기 영상 안의 같은 순간을 따라가요.
-function editClips(fn) {
-  const T = player.time(), [k0, t0] = clipAt(T), key0 = clips[k0]?.key;
-  const loc = t => { const [k, lt] = clipAt(t); return { key: clips[k]?.key, t: lt }; };
-  const evs = game.events.map(e => ({ e, ...loc(e.t) }));
-  const qs = game.quarters.map(q => ({ e: q, ...loc(q.t) }));
-  const cms = game.comments.map(c => ({ e: c, ...loc(c.t) }));
-  const inss = game.inserts.map(c => ({ e: c, ...loc(c.t) }));
-  const muss = game.music.map(c => ({ e: c, ...loc(c.t) }));
-  const oldCuts = game.sb.cuts.map(c => { const ks = clipAt(c.s)[0], ke = clipAt(c.e - 0.001)[0]; return { s: loc(c.s), e: loc(c.e - 0.001), span: clips.slice(ks, ke + 1).map(x => x.key) }; });
+// 영상 배치(순서·길이)를 기록과 함께 저장해 둬요. 영상을 다시 열어도 기록이 자기 영상을 따라가게 하려고요.
+const layOf = () => clips.map(c => ({ key: c.key, dur: c.dur }));
+function layOff(lay, k) { let o = 0; for (let i = 0; i < k; i++) o += lay[i].dur; return o; }
+function layAt(lay, T) {
+  let o = 0;
+  for (let k = 0; k < lay.length; k++) {
+    if (T < o + lay[k].dur || k === lay.length - 1) return [k, Math.max(0, T - o)];
+    o += lay[k].dur;
+  }
+  return [0, 0];
+}
+function stampLayout() { if (mode === 'file' && clips.length) game.layout = layOf(); }
+// 기록·쿼터·카드·자막·음악·잘라낸 구간·내보내기 범위를 옛 배치에서 새 배치로 옮겨요. 각자 자기 영상 안의 같은 순간을 따라가요.
+// 새 배치에 없는 영상의 것은 지워요.
+function relayout(oldLay, newLay) {
+  if (!oldLay.length) return;
+  const loc = t => { const [k, lt] = layAt(oldLay, t); return { key: oldLay[k]?.key, t: lt }; };
+  const idx = key => newLay.findIndex(c => c.key === key);
+  const mv = list => list.map(e => ({ e, ...loc(e.t) }));
+  const back = list => list.filter(x => idx(x.key) >= 0).map(x => ({ ...x.e, t: layOff(newLay, idx(x.key)) + x.t }));
+  const evs = mv(game.events), qs = mv(game.quarters), cms = mv(game.comments), inss = mv(game.inserts), muss = mv(game.music);
+  const oldCuts = game.sb.cuts.map(c => { const ks = layAt(oldLay, c.s)[0], ke = layAt(oldLay, c.e - 0.001)[0]; return { s: loc(c.s), e: loc(c.e - 0.001), span: oldLay.slice(ks, ke + 1).map(x => x.key) }; });
   const oldTrim = ['trimStart', 'trimEnd'].map(k => game.sb[k] == null ? null : loc(game.sb[k]));
-  fn();
-  const idx = key => clips.findIndex(c => c.key === key);
-  const back = list => list.filter(x => idx(x.key) >= 0).map(x => ({ ...x.e, t: offset(idx(x.key)) + x.t }));
   game.events = back(evs).sort((a, b) => a.t - b.t || a.id - b.id);
   game.quarters = back(qs);
   game.comments = back(cms).sort((a, b) => a.t - b.t);
@@ -2163,12 +2264,20 @@ function editClips(fn) {
   game.music = back(muss).sort((a, b) => a.t - b.t);
   // 잘라낸 구간은 걸친 영상들이 같은 순서로 붙어 있을 때만 남겨요 (하나라도 빠지거나 순서가 바뀌면 지워요)
   game.sb.cuts = normCuts(oldCuts.filter(c => { const is = c.span.map(idx); return is.every((v, i) => v >= 0 && (i === 0 || v === is[i - 1] + 1)); })
-    .map(c => ({ s: offset(idx(c.s.key)) + c.s.t, e: offset(idx(c.e.key)) + c.e.t + 0.001 })));
-  // 내보낼 시작·끝도 자기 영상을 따라가요. 그 영상을 뺐으면 지워요.
-  ['trimStart', 'trimEnd'].forEach((k, i) => { const x = oldTrim[i]; game.sb[k] = x && idx(x.key) >= 0 ? offset(idx(x.key)) + x.t : null; });
+    .map(c => ({ s: layOff(newLay, idx(c.s.key)) + c.s.t, e: layOff(newLay, idx(c.e.key)) + c.e.t + 0.001 })));
+  ['trimStart', 'trimEnd'].forEach((k, i) => { const x = oldTrim[i]; game.sb[k] = x && idx(x.key) >= 0 ? layOff(newLay, idx(x.key)) + x.t : null; });
+}
+// ---------- 영상 목록 (순서 바꾸기·빼기) ----------
+// 영상 순서를 바꾸면 각 기록·쿼터·잘라낸 구간이 자기 영상 안의 같은 순간을 따라가요.
+function editClips(fn) {
+  const T = player.time(), [k0, t0] = clipAt(T), key0 = clips[k0]?.key;
+  const oldLay = layOf();
+  fn();
+  relayout(oldLay, layOf());
   cutStart = null; undoStack = []; redoStack = [];
   game.source = { type: 'file', names: clips.map(c => c.name) };
-  const k = idx(key0);
+  stampLayout();
+  const k = clips.findIndex(c => c.key === key0);
   cur = -1;
   if (clips.length) player.seek(k >= 0 ? offset(k) + t0 : 0);
   save(); renderAll(); updateSrcLabel();
