@@ -3532,11 +3532,16 @@ $('#btnExport').onclick = async () => {
         if (!vt) throw new Error(`${c.file.name}: 영상 트랙을 찾지 못했어요.`);
         if (!(await vt.canDecode())) throw new Error(`${c.file.name}: 이 브라우저에서 열 수 없는 영상 형식이에요.`);
         const at = await input.getPrimaryAudioTrack();
-        return { input, vt, at: at && (await at.canDecode()) ? at : null, t0: await vt.getFirstTimestamp() };
+        const t0 = await vt.getFirstTimestamp();
+        // 영상 트랙이 실제로 끝나는 지점(이 영상 안의 시각). 휴대폰 영상은 소리가 영상보다 길거나 짧은 경우가 많아서 이걸 기준으로 이어 붙여요.
+        let vEnd = null; try { vEnd = (await vt.computeDuration()) - t0; } catch {}
+        return { input, vt, at: at && (await at.canDecode()) ? at : null, t0, vEnd };
       })());
       return inputs.get(k);
     };
-    const opened = await Promise.all(parts.map(async part => ({ ...part, ...(await openClip(part.k)) })));
+    // toEff: 이 조각의 실제 끝. 영상 트랙이 컨테이너 길이(소리 포함)보다 먼저 끝나면 거기서 끊어요. 안 그러면 다음 조각이 소리 끝까지 기다리는 동안
+    // 마지막 화면이 멈춰 보여요 (쿼터 영상 사이마다 0.1~0.5초씩 멈추던 문제).
+    const opened = (await Promise.all(parts.map(async part => ({ ...part, ...(await openClip(part.k)) })))).map(pt => ({ ...pt, toEff: pt.vEnd != null && pt.vEnd < pt.to - 0.02 ? Math.max(pt.from + 0.05, pt.vEnd) : pt.to }));
 
     // 'youtube' matches the video team's Resolve preset: 1920×1080 (1080×1920 for portrait),
     // H.264, constant 30 fps, AAC stereo 48 kHz. 'original' keeps the first clip's size and timing.
@@ -3648,7 +3653,7 @@ $('#btnExport').onclick = async () => {
     await output.start();
     const brNote = ` · ${W}×${H} ${FPS ? `${FPS}fps` : '원본 fps'} · ${CODEC_NAME[codec] || codec}${typeof quality === 'number' ? ` · ${(quality / 1e6).toFixed(1)} Mbps` : ''}`;
 
-    const span = parts.reduce((n, p) => n + p.to - p.from, 0) + pending.reduce((n, i) => n + (+i.dur || 6), 0);
+    const span = opened.reduce((n, p) => n + p.toEff - p.from, 0) + pending.reduce((n, i) => n + (+i.dur || 6), 0);
     let base = 0, done = 0, lastV = -1, lastA = 0, nextF = 0;
     const report = t => {
       const p = Math.min(1, (done + t) / span);
@@ -3689,7 +3694,7 @@ $('#btnExport').onclick = async () => {
     for (const part of opened) {
       while (pending.length && pending[0].t <= part.o + part.from + 0.02) await emitCard(pending.shift());   // 나누는 기준(0.02)과 같은 여유
       curClip = part.k + 1;
-      const { vt, at, t0, o, from, to } = part;
+      const { vt, at, t0, o, from, to: toFull, toEff: to } = part;   // to: 영상이 실제로 있는 끝, toFull: 컨테이너 끝
       const len = to - from;
       const videoJob = (async () => {
         for await (const sample of new MB.VideoSampleSink(vt).samples(t0 + from, t0 + to)) {
@@ -3730,7 +3735,7 @@ $('#btnExport').onclick = async () => {
       const audioJob = (async () => {
         if (!audioSource) return;
         const { sampleRate: sr, numberOfChannels: ch } = audioFormat;
-        placeMusic(o + from, o + to, base);
+        placeMusic(o + from, o + toFull, base);   // 음악 시작점은 잘려 나간 꼬리까지 포함해서 찾아요
         if (!at) {
           // 소리 없는 영상: 무음을 채우고 그 위에 효과음만 얹어요.
           for (let cur = from; cur < to - 1e-4;) {
@@ -3768,6 +3773,16 @@ $('#btnExport').onclick = async () => {
           lastA = s.timestamp + s.duration;
           await audioSource.add(s);
           s.close();
+        }
+        // 소리가 영상보다 먼저 끝났으면 무음으로 이어 줘요 (소리 끊김·재생기에 따라 소리가 밀리는 것을 막아요).
+        const partEnd = base + (to - from);
+        for (let cur = Math.max(lastA, base); cur < partEnd - 0.03;) {
+          if (job.canceled) throw new Error('canceled');
+          const l = Math.min(0.5, partEnd - cur), n = Math.round(l * sr), data = new Float32Array(n * ch);
+          mixMusic(data, n, ch, sr, cur); mixSfx(data, n, ch, sr, o + from + (cur - base));
+          const smp = new MB.AudioSample({ data, format: 'f32-planar', numberOfChannels: ch, sampleRate: sr, timestamp: cur });
+          await audioSource.add(smp); smp.close();
+          lastA = cur + n / sr; cur = lastA;
         }
       })();
       await Promise.all([videoJob, audioJob]);
