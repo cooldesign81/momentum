@@ -572,7 +572,7 @@
     </div>
     <div class="pane hidden" id="pane-video">
       <section data-sec="clips">
-        <h2>영상 <span id="clipCount"></span> <button id="btnAddClip" class="mini">+ 영상 추가</button></h2>
+        <h2>영상 <span id="clipCount"></span> <button id="btnAddClip" class="mini">+ 영상 추가</button> <button id="btnClipInfo" class="mini" title="영상별 코덱·길이·프레임 간격을 복사해요 (내보내기 문제를 찾을 때 써요)">영상 정보 복사</button></h2>
         <div class="info">영상 파일을 여러 개 열면 순서대로 이어 붙어요 (쿼터별 영상). 영상마다 쿼터를 고를 수 있어요: 자동은 넘어가면 다음 쿼터, 이어서는 쿼터를 그대로, 1Q~OT3은 그 쿼터로 지정해요 (전반·후반 영상이나 연장 영상에 써요). ▲▼로 순서를 바꾸면 기록·카드·자막이 자기 영상을 따라가요. 유튜브 영상은 미리보기만 되고 내보내기는 안 돼요.</div>
         <div class="clips" id="clips"></div>
         <div class="hint" id="clipHint">영상 파일을 열면 여기에 나와요.</div>
@@ -2024,6 +2024,40 @@ $('#btnSync').addEventListener('click', async () => {
 // ---------- 영상 조작 ----------
 let addMode = false;
 $('#btnOpen').addEventListener('click', () => { addMode = false; $('#fileInput').click(); });
+// 영상별 코덱·길이·프레임 간격을 글로 만들어 복사해요. 내보내기에서 멈춤 같은 문제가 생길 때 원인을 찾는 단서예요.
+$('#btnClipInfo').addEventListener('click', async () => {
+  if (mode !== 'file' || !clips.length) { toast('영상 파일을 먼저 열어 주세요.', true); return; }
+  toast('영상 정보를 읽는 중…');
+  const lines = [];
+  try {
+    const MB = await import(MEDIABUNNY_URL);
+    for (const [i, c] of clips.entries()) {
+      const head = `#${i + 1} ${c.name} | ${(c.file.size / 1e6).toFixed(1)}MB | 재생기 ${c.dur.toFixed(2)}초`;
+      try {
+        const input = new MB.Input({ source: new MB.BlobSource(c.file), formats: MB.ALL_FORMATS });
+        const vt = await input.getPrimaryVideoTrack(), at = await input.getPrimaryAudioTrack();
+        let v = '영상 없음';
+        if (vt) {
+          const t0 = await vt.getFirstTimestamp(), end = await vt.computeDuration();
+          const ts = [];
+          for await (const pk of new MB.EncodedPacketSink(vt).packets()) ts.push(pk.timestamp);
+          ts.sort((x, y) => x - y);
+          let gap = 0, gapAt = 0;
+          for (let k = 1; k < ts.length; k++) if (ts[k] - ts[k - 1] > gap) { gap = ts[k] - ts[k - 1]; gapAt = ts[k - 1]; }
+          const n = ts.length;
+          v = `영상 ${vt.codec} ${vt.displayWidth}x${vt.displayHeight} 회전${vt.rotation ?? 0} 첫 프레임 ${t0.toFixed(3)} 끝 ${end.toFixed(3)} 프레임 ${n}개(평균 ${(n / Math.max(0.01, end - t0)).toFixed(1)}fps) 가장 긴 간격 ${gap.toFixed(3)}초(${gapAt.toFixed(2)}초 지점)`;
+        }
+        let a = '소리 없음';
+        if (at) { const a0 = await at.getFirstTimestamp(), a1 = await at.computeDuration(); a = `소리 ${at.codec} ${at.sampleRate}Hz ${at.numberOfChannels}ch 첫 ${a0.toFixed(3)} 끝 ${a1.toFixed(3)}`; }
+        lines.push(`${head}\n   ${v}\n   ${a}`);
+        input.dispose?.();
+      } catch (e) { lines.push(`${head}\n   읽지 못함: ${e.message || e}`); }
+    }
+  } catch (e) { toast('영상 정보를 읽지 못했어요: ' + (e.message || e), true); return; }
+  const text = lines.join('\n');
+  try { await navigator.clipboard.writeText(text); toast('영상 정보를 복사했어요. 붙여넣어 보내 주세요.'); }
+  catch { prompt('복사해서 보내 주세요 (Ctrl+C)', text); }
+});
 $('#btnAddClip').addEventListener('click', () => { addMode = true; $('#fileInput').click(); });
 $('#fileInput').addEventListener('change', ev => { openFiles(ev.target.files, addMode); addMode = false; ev.target.value = ''; });
 $('#btnYt').addEventListener('click', () => openYt($('#ytUrl').value));
