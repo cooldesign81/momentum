@@ -3683,6 +3683,13 @@ $('#btnExport').onclick = async () => {
         // 영상 트랙이 실제로 끝나는 지점(이 영상 안의 시각). 휴대폰 영상은 소리가 영상보다 길거나 짧은 경우가 많아서 이걸 기준으로 이어 붙여요.
         let vEnd = null, aEnd = null; try { vEnd = (await vt.computeDuration()) - t0; } catch {}
         if (at) { try { aEnd = (await at.computeDuration()) - t0; } catch {} }
+        // 영상 트랙이 재생기 길이보다 훨씬 길다고 적혀 있으면(마지막 프레임 길이가 이상한 파일), 실제 마지막 프레임 시각으로 다시 잡아요.
+        if (vEnd != null && vEnd > c.dur + 0.1) {
+          try {
+            const lp = await new MB.EncodedPacketSink(vt).getPacket(Infinity, { metadataOnly: true });
+            if (lp) vEnd = Math.min(vEnd, lp.timestamp - t0 + (lp.duration > 0 && lp.duration < 0.5 ? lp.duration : 1 / 30));
+          } catch {}
+        }
         return { input, vt, at: at && (await at.canDecode()) ? at : null, t0, vEnd, aEnd };
       })());
       return inputs.get(k);
@@ -3849,6 +3856,7 @@ $('#btnExport').onclick = async () => {
       curClip = part.k + 1;
       const { vt, at, t0, o, from, to: toFull, toEff: to } = part;   // to: 영상이 실제로 있는 끝, toFull: 컨테이너 끝
       const len = to - from;
+      const partEnd = base + len;   // 이 조각의 끝 (출력 시각). 마지막 프레임이 이보다 길게 늘어나면 다음 조각이 그만큼 밀려 화면이 멈춰 보여요.
       const videoJob = (async () => {
         for await (const sample of new MB.VideoSampleSink(vt).samples(t0 + from, t0 + to)) {
           if (job.canceled) { sample.close(); throw new Error('canceled'); }
@@ -3867,7 +3875,7 @@ $('#btnExport').onclick = async () => {
             if (FPS) {
               // Constant frame rate: emit every 1/FPS slot this source frame covers (phones record
               // variable frame rate), repeating or skipping source frames as needed.
-              const end = ts + (sample.duration || 1 / FPS);
+              const end = Math.min(ts + (sample.duration || 1 / FPS), Math.max(partEnd, ts + 1 / FPS));
               while (nextF / FPS < end - 1e-6) {
                 const ft = nextF / FPS;
                 paint(o + from + (ft - base));
@@ -3876,7 +3884,7 @@ $('#btnExport').onclick = async () => {
               }
             } else {
               paint(o + local);
-              await videoSource.add(ts, sample.duration);
+              await videoSource.add(ts, sample.duration ? Math.max(0.001, Math.min(sample.duration, Math.max(partEnd - ts, 1 / 30))) : sample.duration);
             }
           } finally {
             sample.close();
@@ -3928,7 +3936,6 @@ $('#btnExport').onclick = async () => {
           s.close();
         }
         // 소리가 영상보다 먼저 끝났으면 무음으로 이어 줘요 (소리 끊김·재생기에 따라 소리가 밀리는 것을 막아요).
-        const partEnd = base + (to - from);
         for (let cur = Math.max(lastA, base); cur < partEnd - 0.03;) {
           if (job.canceled) throw new Error('canceled');
           const l = Math.min(0.5, partEnd - cur), n = Math.round(l * sr), data = new Float32Array(n * ch);
