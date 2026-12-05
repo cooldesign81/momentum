@@ -511,7 +511,7 @@
       <section class="row">
         <select id="logFilter"></select>
         <label class="check" style="white-space:nowrap"><input type="checkbox" id="logFollow" checked> 영상 따라가기</label>
-        <button id="btnMoveMode" class="hidden" style="white-space:nowrap" title="기록 여러 개를 골라 다른 영상 자리로 옮겨요">기록 옮기기</button>
+        <button id="btnMoveMode" style="white-space:nowrap" title="기록 여러 개를 골라 다른 영상 자리로 옮겨요">기록 옮기기</button>
       </section>
       <section id="moveBar" class="hidden">
         <div class="hint" style="margin-bottom:6px">옮길 기록을 골라 주세요. 한 줄을 누르고 다른 줄을 Shift+클릭하면 그 사이가 모두 선택돼요.</div>
@@ -1374,7 +1374,6 @@ function renderLog() {
     : `<div class="ev ${pk(e) ? 'picked' : ''}" data-id="${+e.id}" data-key="e${+e.id}" data-t="${+e.t}"><input type="checkbox" class="sel" ${pk(e) ? 'checked' : ''}><span class="t">${fmt(e.t)}</span><span><span class="${e.team ? 'b' : 'a'}">${esc(e.player)}</span> ${STAT[e.k].short}</span><button class="x" data-del="${+e.id}" title="지우기">✕</button></div>`).join('')
     : '<section class="hint">아직 기록이 없어요.</section>';
   const canMove = mode === 'file' && clips.length > 1;
-  $('#btnMoveMode').classList.toggle('hidden', !canMove);
   if (mvMode && !canMove) { mvMode = false; mvSel = new Set(); $('#moveBar').classList.add('hidden'); $('#log').classList.remove('mv'); }
   renderMoveBar();
   lastNow = null;
@@ -1400,7 +1399,10 @@ function setMoveMode(on) {
   if (on) $('#logFilter').value = '';
   renderLog();
 }
-$('#btnMoveMode').addEventListener('click', () => setMoveMode(!mvMode));
+$('#btnMoveMode').addEventListener('click', () => {
+  if (!mvMode && !(mode === 'file' && clips.length > 1)) { toast('기록을 옮기려면 영상을 2개 이상 열어 두어야 해요. [영상 편집]에서 영상 파일을 열어 주세요.', true); return; }
+  setMoveMode(!mvMode);
+});
 function pickRow(row, range) {
   const keys = [...$$('#log .ev')].map(r => r.dataset.key), k = row.dataset.key;
   if (range && mvLast && keys.includes(mvLast)) {
@@ -3643,8 +3645,9 @@ $('#btnExport').onclick = async () => {
         const at = await input.getPrimaryAudioTrack();
         const t0 = await vt.getFirstTimestamp();
         // 영상 트랙이 실제로 끝나는 지점(이 영상 안의 시각). 휴대폰 영상은 소리가 영상보다 길거나 짧은 경우가 많아서 이걸 기준으로 이어 붙여요.
-        let vEnd = null; try { vEnd = (await vt.computeDuration()) - t0; } catch {}
-        return { input, vt, at: at && (await at.canDecode()) ? at : null, t0, vEnd };
+        let vEnd = null, aEnd = null; try { vEnd = (await vt.computeDuration()) - t0; } catch {}
+        if (at) { try { aEnd = (await at.computeDuration()) - t0; } catch {} }
+        return { input, vt, at: at && (await at.canDecode()) ? at : null, t0, vEnd, aEnd };
       })());
       return inputs.get(k);
     };
@@ -3664,6 +3667,11 @@ $('#btnExport').onclick = async () => {
     }
     const FPS = Number(cfg.fps) || 0;
     const notes = [];
+    // 영상마다 화면·소리·재생기 길이가 많이 다르면 알려 줘요 (멈춤 같은 문제를 찾을 때 단서가 돼요).
+    { const seen = new Set(), odd = [];
+      for (const pt of opened) { if (seen.has(pt.k)) continue; seen.add(pt.k); const d = clips[pt.k].dur;
+        if ((pt.vEnd != null && Math.abs(pt.vEnd - d) > 0.3) || (pt.vEnd != null && pt.aEnd != null && Math.abs(pt.aEnd - pt.vEnd) > 0.3)) odd.push(`영상 ${pt.k + 1} 화면 ${pt.vEnd?.toFixed(2)}초·소리 ${pt.aEnd == null ? '없음' : pt.aEnd.toFixed(2)}초·재생기 ${d.toFixed(2)}초`); }
+      if (odd.length) notes.push('길이 차이 ' + odd.slice(0, 4).join(' / ')); }
     const CODEC_NAME = { avc: 'H.264', hevc: 'H.265', av1: 'AV1', vp9: 'VP9' };
     const wanted = cfg.vcodec || 'avc';
     const codec = await MB.getFirstEncodableVideoCodec([wanted, ...['avc', 'hevc', 'vp9', 'av1'].filter(c => c !== wanted)], { width: W, height: H });
