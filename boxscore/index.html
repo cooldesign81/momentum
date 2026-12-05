@@ -977,7 +977,7 @@ async function openFiles(files, append) {
   warnBad();
   if (!loaded.length) return;
   // 열려 있던 영상(없으면 저장해 둔 배치)을 기억해 뒀다가, 이어서 기록하는 경우 기록이 자기 영상을 따라가게 해요.
-  const oldLay = mode === 'file' && clips.length ? layOf() : (game.layout || []);
+  const oldLay = game.layout && game.layout.length ? game.layout : (mode === 'file' && clips.length ? layOf() : []);
   attachSource({ type: 'file', names: loaded.map(c => c.name) });
   teardownYt();
   clips.forEach(c => URL.revokeObjectURL(c.url));
@@ -989,6 +989,7 @@ async function openFiles(files, append) {
   if (oldLay.length && !same && (game.events.length || game.quarters.length || game.comments.length || game.inserts.length || game.music.length)
     && oldLay.every(o => newLay.some(n => n.key === o.key))) {
     relayout(oldLay, newLay);
+    cutStart = null;
     toast('기록을 각자 영상 자리로 옮겼어요.');
   }
   game.source = { type: 'file', names: loaded.map(c => c.name) };
@@ -1374,7 +1375,7 @@ function renderLog() {
     : `<div class="ev ${pk(e) ? 'picked' : ''}" data-id="${+e.id}" data-key="e${+e.id}" data-t="${+e.t}"><input type="checkbox" class="sel" ${pk(e) ? 'checked' : ''}><span class="t">${fmt(e.t)}</span><span><span class="${e.team ? 'b' : 'a'}">${esc(e.player)}</span> ${STAT[e.k].short}</span><button class="x" data-del="${+e.id}" title="지우기">✕</button></div>`).join('')
     : '<section class="hint">아직 기록이 없어요.</section>';
   const canMove = mode === 'file' && clips.length > 1;
-  if (mvMode && !canMove) { mvMode = false; mvSel = new Set(); $('#moveBar').classList.add('hidden'); $('#log').classList.remove('mv'); }
+  if (mvMode && !canMove) { mvMode = false; mvSel = new Set(); $('#moveBar').classList.add('hidden'); $('#log').classList.remove('mv'); $('#btnMoveMode').textContent = '기록 옮기기'; }
   renderMoveBar();
   lastNow = null;
 }
@@ -1430,7 +1431,7 @@ function renderMoveBar() {
   $('#mvGo').disabled = !items.length;
 }
 $('#mvFrom').addEventListener('change', () => { mvFromAuto = false; });
-$('#mvAll').addEventListener('click', () => { mvSel = new Set([...game.events.map(e => 'e' + e.id), ...game.quarters.map(q => 'q' + q.id)]); renderLog(); });
+$('#mvAll').addEventListener('click', () => { mvSel = new Set($$('#log .ev').map(r => r.dataset.key)); renderLog(); });   // 지금 보이는 줄만
 $('#mvNone').addEventListener('click', () => { mvSel = new Set(); mvLast = null; mvFromAuto = true; renderLog(); });
 $('#mvGo').addEventListener('click', () => {
   const items = mvItems(); if (!items.length) return;
@@ -1696,6 +1697,7 @@ function startNewGame(src) {
   game = newGame(); game.played = {}; undoStack = []; redoStack = []; selected = null; clearAst();
   cutStart = null;
   game.source = src;
+  stampLayout();   // 지금 열려 있는 영상 기준으로 기록하니까 배치도 같이 저장해요
   save(); renderAll();
 }
 $('#btnNew').addEventListener('click', () => {
